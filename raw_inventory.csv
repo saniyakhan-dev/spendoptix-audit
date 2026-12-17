@@ -1,0 +1,17 @@
+row,site_or_app,platform,environment,media_type,reach_m,floor_cpm_inr,language
+1,JioHotstar,Mobile OTT,"App, OTT",Video,330,218,"Hindi, English"
+2,JioHotstar,CTV,CTV,Video,130.4,260,"Hindi, English"
+3,facebook.com,Web,Web/mWeb,Display,315,80,English
+4,whatsapp.com,Web,Web/mWeb,Display,45,150,English
+5,Netflix,CTV,CTV,Video,30,650,"Hindi, English"
+6,bhaskar.com,Web,Web/mWeb,Display,31.5,60,Marathi
+7,Dainik Bhaskar,App,App,Display,22.5,60,Hindi
+8,Zee News,App,App,Display,9,60,Punjabi
+9,ndtv.com,Web,Web/mWeb,Display,45,80,English
+10,ndtv.in,Web,Web/mWeb,Display,18,60,English
+11,NDTV,App,App,Display,12.2,80,"English, Hindi"
+12,Way2News,App,App,Display,13.5,60,Telugu
+13,Way2News - Short News App,Mobile OTT,"App, OTT",Video,10,60,"Telugu, Tamil, + Hindi"
+14,dailyhunt.in,Web,Web/mWeb,Display,13.5,60,Multilingual
+15,Roblox,App,App,Display,7.2,60,English
+16,sarkariresult.com,Web,Web/mWeb,Display,27,60,Hindi
