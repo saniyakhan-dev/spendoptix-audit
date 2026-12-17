@@ -1,6 +1,0 @@
-row,site_or_app,platform,reach_m,floor_cpm_inr,adstxt_status,google_authorized,exclusion_reason
-3,facebook.com,Web,315,80,OK (ads.txt),False,Walled garden (Meta); not open-exchange DV360 web display.
-4,whatsapp.com,Web,45,150,NOT_FOUND (404),False,Non-monetizable web display; no third-party display ads.
-5,Netflix,CTV,30,650,NO_DOMAIN,False,Closed ad stack; ad-tier not open via DV360 in India.
-15,Roblox,App,7.2,60,NO_DOMAIN,False,Closed gaming ecosystem; not standard open display.
-16,sarkariresult.com,Web,27,60,BLOCKED (cannot confirm),False,Brand-safety / MFA risk vertical; not premium planner inventory.

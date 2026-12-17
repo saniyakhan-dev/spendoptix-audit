@@ -1,9 +1,0 @@
-Dimension,Total_Pct,Audit_Status
-Gender,100,PASS
-Age,100,PASS
-Household Income,101,FAIL (Sums to 101%)
-Geo (Uttar Pradesh),,MISSING (Not in publisher data)
-Crosstab (Women 25-34),,MISSING (Do not multiply marginals)
-Inventory Join (tv9hindi.com),,ORPHAN_RECORD (Not in 16-row inventory export)
-Source / Date / Sample / Confidence,,MISSING (Not provided)
-Gender Buckets,,BINARY_ONLY (No Unknown/Other)
