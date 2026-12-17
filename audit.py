@@ -3,30 +3,35 @@
 SpendOptix inventory audit.
 
 Input:
-    raw_inventory.csv      (16-row "Discover Inventory" export, untouched)
+    raw_inventory.csv       (16-row "Discover Inventory" export, untouched)
 
 Outputs:
-    cleaned_inventory.csv  (planner view, 10 columns, buyable rows only)
-    excluded_inventory.csv (quarantined rows + ads.txt evidence + reason)
-    audience_checks.csv    (tv9hindi.com math and targeting audit)
+    cleaned_inventory.csv   (planner view, 10 columns, buyable rows)
+    excluded_inventory.csv  (quarantined rows + ads.txt evidence + reason)
+    audience_checks.csv     (tv9hindi.com math and targeting audit)
 
-Rules:
-- Raw values are never overwritten.
-- Planner reach/floor columns are prefixed Est_ to show they are exported
+Routing rules (in order):
+  1. Closed platform class (Meta, WhatsApp, Netflix, Roblox) -> excluded
+  2. Brand-safety / MFA vertical (Jobs/Government)          -> excluded
+  3. Web row + definitive ads.txt 404                        -> excluded
+  4. Unclassified publisher                                  -> planner, tag Verify Publisher
+  5. Otherwise                                               -> planner, tag from live evidence
+
+Design notes:
+- Raw values are preserved. Est_ prefix on reach/floor marks them as exported
   estimates until confirmed against rate cards, SSPs, or DV360 reach planner.
-- Routing is rule-driven:
-    Rule 1: closed platform class (Meta, WhatsApp, Netflix, Roblox) -> excluded
-    Rule 2: brand-safety / MFA vertical (Jobs/Government) -> excluded
-    Rule 3: web row + definitive ads.txt 404 -> excluded (supply path unverified)
-    Rule 4: everything else -> planner row, tagged from live ads.txt evidence
-- 403, timeout, or HTML response is NOT treated as absence. Only a 404 for
-  both ads.txt and app-ads.txt excludes a web row.
+- 403, timeout, or HTML response is NOT treated as absence. Only a 404 for both
+  ads.txt and app-ads.txt excludes a web row.
 - Repeated floor values are flagged as a pattern to confirm (rate card tier vs
   placeholder), never treated as an error.
+- Semantic knowledge (closed platform, vertical, publisher grouping, language
+  corrections) is kept in explicit rule tables because it cannot be derived from
+  a raw CSV or from ads.txt alone. Unknown sites are tagged Verify Publisher
+  rather than silently classified as normal.
 
 Run:
-    python3 audit_inventory.py            # live ads.txt checks
-    python3 audit_inventory.py --no-live  # offline, deterministic
+    python3 audit_inventory.py             # live ads.txt checks
+    python3 audit_inventory.py --no-live   # offline, deterministic
 """
 from __future__ import annotations
 
@@ -40,9 +45,19 @@ from pathlib import Path
 LIVE = "--no-live" not in sys.argv
 
 # ---------------------------------------------------------------------------
-# Rule tables
+# Rule tables (explicit business knowledge)
+#
+# In production these tables are replaced by:
+#   - DV360 exchange classification (walled-garden list) for CLOSED_PLATFORMS
+#   - IAS / DoubleVerify brand-safety categories for BRAND_SAFETY_RISK_VERTICALS
+#   - publisher taxonomy / entity resolution (Comscore, Similarweb) for PUBLISHER_MAP
+#   - publisher taxonomy vertical classification for VERTICAL_CLASSIFICATION
+#   - site review / publisher metadata for LANGUAGE_CORRECTIONS
+# None of that is available through a free public API, so v1 keeps the knowledge
+# explicit and auditable. Adding a new publisher is a one-line change.
 # ---------------------------------------------------------------------------
 
+# Production equivalent: DV360 exchange classification / walled-garden list
 CLOSED_PLATFORMS = {
     "facebook.com": "Walled garden (Meta); not open-exchange DV360 web display.",
     "whatsapp.com": "Non-monetizable web display; no third-party display ads.",
@@ -50,8 +65,10 @@ CLOSED_PLATFORMS = {
     "Roblox":       "Closed gaming ecosystem; not standard open display.",
 }
 
+# Production equivalent: IAS / DoubleVerify brand-safety categories
 BRAND_SAFETY_RISK_VERTICALS = {"Jobs/Government"}
 
+# Production equivalent: publisher taxonomy / entity resolution
 PUBLISHER_MAP = {
     "JioHotstar":                "JioHotstar",
     "bhaskar.com":               "Dainik Bhaskar",
@@ -65,7 +82,8 @@ PUBLISHER_MAP = {
     "dailyhunt.in":              "Dailyhunt",
 }
 
-VERTICAL_MAP = {
+# Production equivalent: publisher taxonomy vertical classification
+VERTICAL_CLASSIFICATION = {
     "JioHotstar":                "OTT",
     "bhaskar.com":               "News",
     "Dainik Bhaskar":            "News",
@@ -83,6 +101,7 @@ VERTICAL_MAP = {
     "sarkariresult.com":         "Jobs/Government",
 }
 
+# Production equivalent: site review / publisher metadata
 LANGUAGE_CORRECTIONS = {
     "bhaskar.com": "Hindi",
     "ndtv.in":     "Hindi",
@@ -157,10 +176,19 @@ def check_adstxt(domain: str):
 # Routing: planner vs excluded
 # ---------------------------------------------------------------------------
 
+def is_known_publisher(site: str, vertical: str) -> bool:
+    return (
+        site in PUBLISHER_MAP
+        or site in VERTICAL_CLASSIFICATION
+        or site in CLOSED_PLATFORMS
+        or vertical in BRAND_SAFETY_RISK_VERTICALS
+    )
+
+
 def route_row(row, adstxt_status, google_ok):
     """Return (destination, reason, verification_tag)."""
     site = row["site_or_app"]
-    vertical = VERTICAL_MAP.get(site, "Unknown")
+    vertical = VERTICAL_CLASSIFICATION.get(site, "Unknown")
     env = row["environment"]
     is_web = env in ("Web", "Web/mWeb")
 
@@ -181,7 +209,11 @@ def route_row(row, adstxt_status, google_ok):
             "held from planner discovery until seller path is confirmed."
         ), ""
 
-    # Rule 4: planner row — choose tag from evidence
+    # Rule 4: unknown publisher -> planner, visibly flagged for human review
+    if not is_known_publisher(site, vertical):
+        return "planner", "", "Verify Publisher"
+
+    # Rule 5: known publisher -> planner, tag from evidence
     if site in LANGUAGE_CORRECTIONS:
         tag = "Language Corrected"
     elif site == "dailyhunt.in":
@@ -263,7 +295,7 @@ def main() -> int:
             "_row": r["row"],
             "Publisher": publisher,
             "Property": site,
-            "Category": VERTICAL_MAP.get(site, "Unknown"),
+            "Category": VERTICAL_CLASSIFICATION.get(site, "Unknown"),
             "Environment": clean_env(r["environment"]),
             "Format": r["media_type"],
             "Language": clean_lang(site, r["language"]),
@@ -273,6 +305,7 @@ def main() -> int:
             "Verification_Tag": tag,
         })
 
+    # Dynamic reach overlap inside the planner view
     pub_counts = Counter(x["Publisher"] for x in planner_rows)
     for x in planner_rows:
         x["Reach_Overlap"] = "Yes" if pub_counts[x["Publisher"]] > 1 else "No"
