@@ -1,0 +1,12 @@
+Publisher,Property,Category,Environment,Format,Language,Est_Reach_M,Est_Floor_CPM_INR,Reach_Overlap,Verification_Tag
+Dailyhunt,dailyhunt.in,News,Web/mWeb,Display,Multilingual,13.5,60,No,Check Language
+Dainik Bhaskar,Dainik Bhaskar,News,Mobile App,Display,Hindi,22.5,60,Yes,Pending App ID
+Dainik Bhaskar,bhaskar.com,News,Web/mWeb,Display,Hindi,31.5,60,Yes,Language Corrected
+NDTV,NDTV,News,Mobile App,Display,"English, Hindi",12.2,80,Yes,Pending App ID
+NDTV,ndtv.com,News,Web/mWeb,Display,English,45,80,Yes,DV360 Verified
+NDTV,ndtv.in,News,Web/mWeb,Display,Hindi,18,60,Yes,Language Corrected
+Way2News,Way2News,News,Mobile App,Display,Telugu,13.5,60,Yes,Pending App ID
+Way2News,Way2News - Short News App,News,Mobile App,Video,"Telugu, Tamil, Hindi",10,60,Yes,Pending App ID
+Zee News,Zee News,News,Mobile App,Display,Hindi,9,60,No,Language Corrected
+JioHotstar,JioHotstar,OTT,CTV,Video,"Hindi, English",130.4,260,Yes,Confirm PMP
+JioHotstar,JioHotstar,OTT,Mobile App,Video,"Hindi, English",330,218,Yes,Confirm PMP
