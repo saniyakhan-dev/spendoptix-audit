@@ -1,317 +1,361 @@
 #!/usr/bin/env python3
 """
-SpendOptix inventory audit — minimal single script.
+SpendOptix inventory audit.
 
-Reads:  raw_inventory.csv
-Writes: cleaned_inventory.csv
-Also prints planner shortlist and audience QA checks.
+Input:
+    raw_inventory.csv      (16-row "Discover Inventory" export, untouched)
+
+Outputs:
+    cleaned_inventory.csv  (planner view, 10 columns, buyable rows only)
+    excluded_inventory.csv (quarantined rows + ads.txt evidence + reason)
+    audience_checks.csv    (tv9hindi.com math and targeting audit)
 
 Rules:
-- Preserve raw values; add flags instead of overwriting uncertain data.
-- Every numeric field is EXPORT_ONLY_UNVERIFIED.
-- Repeated floors are treated as context-aware patterns, not errors.
-- Walled-garden / non-monetizable inventory is blocked from default planner discovery.
+- Raw values are never overwritten.
+- Planner reach/floor columns are prefixed Est_ to show they are exported
+  estimates until confirmed against rate cards, SSPs, or DV360 reach planner.
+- Routing is rule-driven:
+    Rule 1: closed platform class (Meta, WhatsApp, Netflix, Roblox) -> excluded
+    Rule 2: brand-safety / MFA vertical (Jobs/Government) -> excluded
+    Rule 3: web row + definitive ads.txt 404 -> excluded (supply path unverified)
+    Rule 4: everything else -> planner row, tagged from live ads.txt evidence
+- 403, timeout, or HTML response is NOT treated as absence. Only a 404 for
+  both ads.txt and app-ads.txt excludes a web row.
+- Repeated floor values are flagged as a pattern to confirm (rate card tier vs
+  placeholder), never treated as an error.
+
+Run:
+    python3 audit_inventory.py            # live ads.txt checks
+    python3 audit_inventory.py --no-live  # offline, deterministic
 """
+from __future__ import annotations
+
 import csv
+import sys
+import urllib.error
+import urllib.request
 from collections import Counter
 from pathlib import Path
 
-# ---------- reference mappings ----------
-PLATFORM_NORM = {
-    "Mobile OTT": "Mobile",
-    "App": "App",
-    "Web": "Web/mWeb",
-    "CTV": "CTV",
+LIVE = "--no-live" not in sys.argv
+
+# ---------------------------------------------------------------------------
+# Rule tables
+# ---------------------------------------------------------------------------
+
+CLOSED_PLATFORMS = {
+    "facebook.com": "Walled garden (Meta); not open-exchange DV360 web display.",
+    "whatsapp.com": "Non-monetizable web display; no third-party display ads.",
+    "Netflix":      "Closed ad stack; ad-tier not open via DV360 in India.",
+    "Roblox":       "Closed gaming ecosystem; not standard open display.",
 }
 
-LANG_CODES = {
-    "Hindi": "hi", "English": "en", "Marathi": "mr",
-    "Punjabi": "pa", "Telugu": "te", "Tamil": "ta",
+BRAND_SAFETY_RISK_VERTICALS = {"Jobs/Government"}
+
+PUBLISHER_MAP = {
+    "JioHotstar":                "JioHotstar",
+    "bhaskar.com":               "Dainik Bhaskar",
+    "Dainik Bhaskar":            "Dainik Bhaskar",
+    "Zee News":                  "Zee News",
+    "ndtv.com":                  "NDTV",
+    "ndtv.in":                   "NDTV",
+    "NDTV":                      "NDTV",
+    "Way2News":                  "Way2News",
+    "Way2News - Short News App": "Way2News",
+    "dailyhunt.in":              "Dailyhunt",
 }
 
-# site_or_app -> (canonical_publisher, duplicate_group, vertical, supply_flag, supply_note)
-PUBLISHERS = {
-    "JioHotstar": ("JioHotstar", "JH", "OTT", "SUPPLY_PATH_UNVERIFIED", "Verify ads.txt/sellers.json before activation."),
-    "facebook.com": ("Meta (Facebook)", "META_FB", "Social", "WALLED_GARDEN_OR_OWN_PLATFORM", "Meta inventory is sold via Meta's own ads system; not open DV360 web display."),
-    "whatsapp.com": ("Meta (WhatsApp)", "META_WA", "Messaging", "NON_MONETIZABLE_ENVIRONMENT", "WhatsApp web does not sell third-party display ads."),
-    "Netflix": ("Netflix", "NFLX", "OTT", "WALLED_GARDEN_OR_OWN_PLATFORM", "Netflix ad tier uses its own/partner platform."),
-    "bhaskar.com": ("Dainik Bhaskar", "DB", "News", "SUPPLY_PATH_UNVERIFIED", "Verify ads.txt/sellers.json before activation."),
-    "Dainik Bhaskar": ("Dainik Bhaskar", "DB", "News", "SUPPLY_PATH_UNVERIFIED", "Verify ads.txt/sellers.json before activation."),
-    "Zee News": ("Zee News", "ZEE", "News", "SUPPLY_PATH_UNVERIFIED", "Verify ads.txt/sellers.json before activation."),
-    "ndtv.com": ("NDTV", "NDTV", "News", "SUPPLY_PATH_UNVERIFIED", "Verify ads.txt/sellers.json before activation."),
-    "ndtv.in": ("NDTV", "NDTV", "News", "SUPPLY_PATH_UNVERIFIED", "Verify ads.txt/sellers.json before activation."),
-    "NDTV": ("NDTV", "NDTV", "News", "SUPPLY_PATH_UNVERIFIED", "Verify ads.txt/sellers.json before activation."),
-    "Way2News": ("Way2News", "W2N", "News", "SUPPLY_PATH_UNVERIFIED", "Verify ads.txt/sellers.json before activation."),
-    "Way2News - Short News App": ("Way2News", "W2N", "News", "SUPPLY_PATH_UNVERIFIED", "Verify ads.txt/sellers.json before activation."),
-    "dailyhunt.in": ("Dailyhunt", "DH", "News", "SUPPLY_PATH_UNVERIFIED", "Verify ads.txt/sellers.json before activation."),
-    "Roblox": ("Roblox", "ROBLOX", "Gaming/UGC", "WALLED_GARDEN_OR_OWN_PLATFORM", "Gaming/UGC usually sold via rewarded or immersive formats."),
-    "sarkariresult.com": ("Sarkari Result", "SR", "Jobs/Government", "MFA_OR_BRAND_SAFETY_REVIEW", "Jobs aggregator; brand-safety review recommended."),
+VERTICAL_MAP = {
+    "JioHotstar":                "OTT",
+    "bhaskar.com":               "News",
+    "Dainik Bhaskar":            "News",
+    "Zee News":                  "News",
+    "ndtv.com":                  "News",
+    "ndtv.in":                   "News",
+    "NDTV":                      "News",
+    "Way2News":                  "News",
+    "Way2News - Short News App": "News",
+    "dailyhunt.in":              "News",
+    "facebook.com":              "Social",
+    "whatsapp.com":              "Messaging",
+    "Netflix":                   "OTT",
+    "Roblox":                    "Gaming/UGC",
+    "sarkariresult.com":         "Jobs/Government",
 }
 
-LANGUAGE_SUSPECTS = {
-    "facebook.com": "English-only label is incomplete for India; needs confirmation.",
-    "bhaskar.com": "bhaskar.com public site is Hindi, not Marathi.",
-    "Zee News": "Zee News is Hindi; Punjabi is Zee Punjabi (different property).",
-    "ndtv.in": "ndtv.in (NDTV India) is Hindi, not English.",
-    "dailyhunt.in": "Multilingual is not a usable targeting code.",
+LANGUAGE_CORRECTIONS = {
+    "bhaskar.com": "Hindi",
+    "ndtv.in":     "Hindi",
+    "Zee News":    "Hindi",
 }
 
-BLOCKED = "BLOCKED_FROM_DEFAULT_DISCOVERY"
-NEEDS = "NEEDS_VERIFICATION"
-CANDIDATE = "VERIFIED_CANDIDATE"
+PLANNER_COLUMNS = [
+    "Publisher", "Property", "Category", "Environment", "Format",
+    "Language", "Est_Reach_M", "Est_Floor_CPM_INR", "Reach_Overlap",
+    "Verification_Tag",
+]
+EXCLUDED_COLUMNS = [
+    "row", "site_or_app", "platform", "reach_m", "floor_cpm_inr",
+    "adstxt_status", "google_authorized", "exclusion_reason",
+]
+AUDIENCE_COLUMNS = ["Dimension", "Total_Pct", "Audit_Status"]
 
-WALLED_GROUPS = {"META_FB", "META_WA", "NFLX", "ROBLOX"}
 
-# ---------- helpers ----------
-def parse_languages(raw_label: str):
-    raw = str(raw_label).strip()
-    malformed = "+" in raw
-    parts = [p.strip() for p in raw.replace("+", ",").split(",") if p.strip()]
-    if any(p.lower() == "multilingual" for p in parts):
-        return ["multiple_unverified"], True, False
-    codes = []
-    for p in parts:
-        if p in LANG_CODES:
-            codes.append(LANG_CODES[p])
+# ---------------------------------------------------------------------------
+# Live ads.txt evidence
+# ---------------------------------------------------------------------------
+
+def fetch(url: str, timeout: int = 6):
+    """Return (http_status, text). Never raises."""
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            status = getattr(r, "status", 200)
+            return status, r.read(200_000).decode("utf-8", errors="ignore")
+    except urllib.error.HTTPError as e:
+        return e.code, ""
+    except Exception:
+        return 0, ""
+
+
+def check_adstxt(domain: str):
+    """Return (status, google_authorized).
+
+    Status values:
+      OK (ads.txt) / OK (app-ads.txt)   readable seller file present
+      NOT_FOUND (404)                   both files definitively 404
+      HTML_PAGE                         200 OK but returned an HTML page
+      BLOCKED (cannot confirm)          403/5xx/timeout; not a definitive absence
+      NO_DOMAIN                         app row with no domain
+      NOT_CHECKED                       --no-live
+    """
+    if not domain or "." not in domain:
+        return "NO_DOMAIN", False
+    if not LIVE:
+        return "NOT_CHECKED", False
+
+    results = {}
+    for name in ("ads.txt", "app-ads.txt"):
+        status, text = fetch(f"https://{domain}/{name}")
+        if status == 200:
+            if "<html" not in text[:300].lower():
+                return f"OK ({name})", ("google.com" in text.lower())
+            results[name] = "html"
+        elif status == 404:
+            results[name] = "404"
         else:
-            malformed = True
-    return codes, malformed, len(codes) > 1
+            results[name] = "blocked"
 
-def is_mobile_capable(platform_norm: str) -> bool:
-    return platform_norm in {"App", "Mobile", "Web/mWeb"}
+    if results.get("ads.txt") == "404" and results.get("app-ads.txt") == "404":
+        return "NOT_FOUND (404)", False
+    if any(v == "html" for v in results.values()):
+        return "HTML_PAGE", False
+    return "BLOCKED (cannot confirm)", False
 
-# ---------- main audit ----------
-def audit(raw_rows):
-    floor_counts = Counter()
-    dup_counts = Counter()
-    parsed = []
 
-    for r in raw_rows:
-        name = r["site_or_app"]
-        pub = PUBLISHERS.get(name, (name, name, "Unknown", "SUPPLY_PATH_UNVERIFIED", "Verify ads.txt/sellers.json/app-ads.txt before activation."))
-        canonical, dup_group, vertical, supply_flag, supply_note = pub
+# ---------------------------------------------------------------------------
+# Routing: planner vs excluded
+# ---------------------------------------------------------------------------
 
-        try:
-            floor_val = float(r["floor_cpm_inr"])
-        except ValueError:
-            floor_val = None
+def route_row(row, adstxt_status, google_ok):
+    """Return (destination, reason, verification_tag)."""
+    site = row["site_or_app"]
+    vertical = VERTICAL_MAP.get(site, "Unknown")
+    env = row["environment"]
+    is_web = env in ("Web", "Web/mWeb")
 
-        try:
-            reach_val = float(r["reach_m"])
-        except ValueError:
-            reach_val = None
+    # Rule 1: closed platform class
+    if site in CLOSED_PLATFORMS:
+        return "excluded", CLOSED_PLATFORMS[site], ""
 
-        if floor_val is not None:
-            floor_counts[floor_val] += 1
-        dup_counts[dup_group] += 1
+    # Rule 2: brand-safety / MFA vertical
+    if vertical in BRAND_SAFETY_RISK_VERTICALS:
+        return "excluded", (
+            "Brand-safety / MFA risk vertical; not premium planner inventory."
+        ), ""
 
-        parsed.append({
-            **r,
-            "canonical_publisher": canonical,
-            "duplicate_group": dup_group,
-            "vertical": vertical,
-            "supply_trust_flag": supply_flag,
-            "supply_trust_note": supply_note,
-            "floor_num": floor_val,
-            "reach_num": reach_val,
-            "platform_norm": PLATFORM_NORM.get(r["platform"], r["platform"]),
-        })
+    # Rule 3: web row with definitive ads.txt 404
+    if is_web and adstxt_status == "NOT_FOUND (404)":
+        return "excluded", (
+            "No ads.txt / app-ads.txt found (HTTP 404) — supply path unverified; "
+            "held from planner discovery until seller path is confirmed."
+        ), ""
 
-    out = []
-    for r in parsed:
-        name = r["site_or_app"]
-        platform_norm = r["platform_norm"]
-        vertical = r["vertical"]
-        dup_group = r["duplicate_group"]
+    # Rule 4: planner row — choose tag from evidence
+    if site in LANGUAGE_CORRECTIONS:
+        tag = "Language Corrected"
+    elif site == "dailyhunt.in":
+        tag = "Check Language"
+    elif vertical == "OTT":
+        tag = "Confirm PMP"
+    elif env in ("App", "Mobile OTT", "App, OTT"):
+        tag = "Pending App ID"
+    elif google_ok:
+        tag = "DV360 Verified"
+    else:
+        tag = "Verify Ads.txt / Seller"
 
-        # language
-        iso, malformed, multi = parse_languages(r["language"])
-        lang_flags = []
-        if malformed:
-            lang_flags.append("LANGUAGE_FORMAT_NON_STANDARD")
-        if multi:
-            lang_flags.append("MULTIPLE_LANGUAGES_CLAIMED")
-        note = LANGUAGE_SUSPECTS.get(name, "")
-        if note:
-            lang_flags.append("LANGUAGE_LABEL_NEEDS_CONFIRMATION")
+    return "planner", "", tag
 
-        # taxonomy
-        tax_flags = []
-        if r["platform"] == "Mobile OTT" or "," in str(r["environment"]):
-            tax_flags.append("ENVIRONMENT_TAXONOMY_AMBIGUITY")
-        if r["platform"] in ("App", "Mobile OTT"):
-            tax_flags.append("MISSING_BUNDLE_ID")
-        if platform_norm == "Web/mWeb":
-            tax_flags.append("PLATFORM_WEB_MWEB_AMBIGUITY")
 
-        # floor
-        fv = r["floor_num"]
-        if fv is None:
-            floor_flags = ["MISSING_FLOOR"]
-            floor_sev = "HIGH"
-        else:
-            same_cat = sum(
-                1 for x in parsed
-                if x["floor_num"] == fv and x["vertical"] == vertical and x["platform_norm"] == platform_norm
-            )
-            distinct_verticals = len({x["vertical"] for x in parsed if x["floor_num"] == fv})
-            floor_flags = []
-            if same_cat >= 2:
-                floor_flags.append("REPEATED_WITHIN_CATEGORY")
-            if floor_counts[fv] >= 3 and distinct_verticals >= 3:
-                floor_flags.append("REPEATED_ACROSS_UNRELATED_VERTICALS")
-            if not floor_flags:
-                floor_flags.append("NO_REPEAT_PATTERN_DETECTED")
-            if "REPEATED_ACROSS_UNRELATED_VERTICALS" in floor_flags:
-                floor_sev = "MEDIUM"
-            elif "REPEATED_WITHIN_CATEGORY" in floor_flags:
-                floor_sev = "LOW"
-            else:
-                floor_sev = "INFO"
+# ---------------------------------------------------------------------------
+# Field cleaning
+# ---------------------------------------------------------------------------
 
-        # reach
-        rv = r["reach_num"]
-        if rv is None:
-            reach_flags = ["MISSING_REACH"]
-            reach_sev = "HIGH"
-        else:
-            reach_flags = []
-            if dup_group and dup_counts[dup_group] > 1:
-                reach_flags.append("REACH_OVERLAP_SAME_PUBLISHER_GROUP")
-            if dup_group in WALLED_GROUPS:
-                reach_flags.append("BRAND_LEVEL_REACH_LIKELY")
-            if "." in str(r["reach_m"]):
-                reach_flags.append("DECIMAL_PRECISION_PRESENT")
-            if not reach_flags:
-                reach_flags.append("NO_REACH_ANOMALY_DETECTED")
-            if "REACH_OVERLAP_SAME_PUBLISHER_GROUP" in reach_flags:
-                reach_sev = "HIGH"
-            elif "BRAND_LEVEL_REACH_LIKELY" in reach_flags:
-                reach_sev = "MEDIUM"
-            else:
-                reach_sev = "INFO"
+def clean_env(env: str) -> str:
+    if env in ("App", "App, OTT", "Mobile OTT"):
+        return "Mobile App"
+    return env
 
-        # planner status
-        supply_flag = r["supply_trust_flag"]
-        if supply_flag in {
-            "NON_MONETIZABLE_ENVIRONMENT",
-            "WALLED_GARDEN_OR_OWN_PLATFORM",
-            "MFA_OR_BRAND_SAFETY_REVIEW",
-        }:
-            status = BLOCKED
-            label = "Not standard curated inventory — confirm supply path before activation."
-        elif (
-            floor_sev == "MEDIUM"
-            or reach_sev == "HIGH"
-            or "LANGUAGE_LABEL_NEEDS_CONFIRMATION" in lang_flags
-            or "LANGUAGE_FORMAT_NON_STANDARD" in lang_flags
-            or "ENVIRONMENT_TAXONOMY_AMBIGUITY" in tax_flags
-        ):
-            status = NEEDS
-            label = "Available for review — confirm flagged items before activation."
-        else:
-            status = CANDIDATE
-            label = "Available — still verify rate card and ads.txt."
 
-        out.append({
-            "inventory_id": f"INV_{r['row']}",
-            "row": r["row"],
-            "raw_site_or_app": name,
-            "raw_platform": r["platform"],
-            "raw_environment": r["environment"],
-            "raw_media_type": r["media_type"],
-            "raw_reach_m": r["reach_m"],
-            "raw_floor_cpm_inr": r["floor_cpm_inr"],
-            "raw_language": r["language"],
+def clean_lang(site: str, raw: str) -> str:
+    if site in LANGUAGE_CORRECTIONS:
+        return LANGUAGE_CORRECTIONS[site]
+    return ", ".join(
+        p.strip() for p in str(raw).replace("+", ",").split(",") if p.strip()
+    )
 
-            "canonical_publisher": r["canonical_publisher"],
-            "duplicate_group": dup_group,
-            "vertical": vertical,
-            "platform_norm": platform_norm,
-            "environment_norm": str(r["environment"]).replace("App, OTT", "App/OTT (ambiguous)"),
-            "media_type_norm": r["media_type"],
-            "domain_or_bundle_id": "MISSING_BUNDLE_ID" if r["platform"] in ("App", "Mobile OTT") else name,
 
-            "reach_m": r["reach_m"],
-            "reach_verification_status": "EXPORT_ONLY_UNVERIFIED",
-            "reach_qa_flags": "|".join(reach_flags),
-            "reach_severity": reach_sev,
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
 
-            "floor_cpm_inr": r["floor_cpm_inr"],
-            "floor_verification_status": "EXPORT_ONLY_UNVERIFIED",
-            "floor_qa_flags": "|".join(floor_flags),
-            "floor_severity": floor_sev,
-
-            "primary_language_iso": iso[0] if iso else "unknown",
-            "languages_iso": ";".join(iso) if iso else "unknown",
-            "language_verification_status": "EXPORT_ONLY_UNVERIFIED",
-            "language_qa_flags": "|".join(lang_flags) if lang_flags else "NO_LANGUAGE_ANOMALY_DETECTED",
-            "language_note": note,
-
-            "supply_trust_flag": supply_flag,
-            "supply_trust_note": r["supply_trust_note"],
-            "taxonomy_qa_flags": "|".join(tax_flags) if tax_flags else "NONE",
-
-            "planner_ready_status": status,
-            "planner_facing_label": label,
-        })
-
-    return out
-
-def audience_checks(raw_rows):
-    print("\nAUDIENCE QA (tv9hindi.com, 18M reach)")
-    print("  Gender: 62 + 38 =", 62 + 38, "%")
-    print("  Age: 18+26+24+14+18 =", 18 + 26 + 24 + 14 + 18, "%")
-    print("  Household income: 4+12+27+33+25 =", 4 + 12 + 27 + 33 + 25, "%  -> SUM_101_PERCENT_ERROR")
-    present = any("tv9hindi" in r["site_or_app"].lower() for r in raw_rows)
-    print("  Join key tv9hindi.com present in inventory:", present,
-          "-> ORPHAN_RECORD" if not present else "-> OK")
-    print("  Missing: state/UP split (MISSING_GEO_SPLIT), age x gender crosstab (MISSING_CROSSTAB), source/date/sample/confidence (MISSING_METADATA)")
-    print("  Gender buckets only Male/Female -> NO_OTHER_GENDER_OPTION")
-
-def planner_shortlist(cleaned):
-    is_news = lambda r: r["vertical"].strip().lower() == "news"
-    is_hindi = lambda r: "hi" in r["languages_iso"].split(";") or "hindi" in r["language_note"].lower()
-    is_mobile = lambda r: is_mobile_capable(r["platform_norm"])
-    is_cheap = lambda r: float(r["floor_cpm_inr"]) < 100 if r["floor_cpm_inr"] else False
-
-    short = [
-        r for r in cleaned
-        if is_news(r) and is_hindi(r) and is_mobile(r) and is_cheap(r)
-        and r["planner_ready_status"] != BLOCKED
-    ]
-    short.sort(key=lambda r: (
-        0 if r["planner_ready_status"] == CANDIDATE else 1,
-        float(r["floor_cpm_inr"]) if r["floor_cpm_inr"] else 9999
-    ))
-    print("\nPLANNER QUERY: Hindi news, mobile, UP, women 25-34, floor < 100")
-    for r in short:
-        print(f"  row {r['row']:>2} | {r['canonical_publisher']:<16} | {r['platform_norm']:<8} | floor ₹{r['floor_cpm_inr']:<4} | {r['planner_ready_status']}")
-    if not short:
-        print("  (none)")
-    print("  UP reach: UNVERIFIED | Women 25-34 crosstab: UNVERIFIED")
-
-def main():
+def main() -> int:
     raw_path = Path("raw_inventory.csv")
-    out_path = Path("cleaned_inventory.csv")
     if not raw_path.exists():
         raise SystemExit("raw_inventory.csv not found in current folder")
+
     with raw_path.open(newline="", encoding="utf-8") as f:
         raw_rows = list(csv.DictReader(f))
 
-    cleaned = audit(raw_rows)
-    fieldnames = list(cleaned[0].keys())
-    with out_path.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
+    # Live ads.txt evidence for every domain-like site_or_app
+    domains = sorted({r["site_or_app"] for r in raw_rows if "." in r["site_or_app"]})
+    evidence = {d: check_adstxt(d) for d in domains}
+
+    print("ADS.TXT EVIDENCE")
+    for d in domains:
+        status, google_ok = evidence[d]
+        print(f"  {d:<20} {status:<24} google_authorized={google_ok}")
+
+    planner_rows = []
+    excluded_rows = []
+
+    for r in raw_rows:
+        site = r["site_or_app"]
+        ad_status, google_ok = evidence.get(site, ("NO_DOMAIN", False))
+        dest, reason, tag = route_row(r, ad_status, google_ok)
+
+        if dest == "excluded":
+            excluded_rows.append({
+                "row": r["row"],
+                "site_or_app": site,
+                "platform": r["platform"],
+                "reach_m": r["reach_m"],
+                "floor_cpm_inr": r["floor_cpm_inr"],
+                "adstxt_status": ad_status,
+                "google_authorized": google_ok,
+                "exclusion_reason": reason,
+            })
+            continue
+
+        publisher = PUBLISHER_MAP.get(site, site)
+        planner_rows.append({
+            "_row": r["row"],
+            "Publisher": publisher,
+            "Property": site,
+            "Category": VERTICAL_MAP.get(site, "Unknown"),
+            "Environment": clean_env(r["environment"]),
+            "Format": r["media_type"],
+            "Language": clean_lang(site, r["language"]),
+            "Est_Reach_M": r["reach_m"],
+            "Est_Floor_CPM_INR": r["floor_cpm_inr"],
+            "Reach_Overlap": "",
+            "Verification_Tag": tag,
+        })
+
+    pub_counts = Counter(x["Publisher"] for x in planner_rows)
+    for x in planner_rows:
+        x["Reach_Overlap"] = "Yes" if pub_counts[x["Publisher"]] > 1 else "No"
+
+    planner_rows.sort(key=lambda x: (x["Category"], x["Publisher"], x["Environment"]))
+
+    with open("cleaned_inventory.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=PLANNER_COLUMNS)
         w.writeheader()
-        w.writerows(cleaned)
+        for row in planner_rows:
+            w.writerow({k: row[k] for k in PLANNER_COLUMNS})
 
-    print(f"Wrote {out_path} ({len(cleaned)} rows from {len(raw_rows)} raw rows)")
-    audience_checks(raw_rows)
-    planner_shortlist(cleaned)
+    with open("excluded_inventory.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=EXCLUDED_COLUMNS)
+        w.writeheader()
+        w.writerows(excluded_rows)
 
-    counts = Counter(r["planner_ready_status"] for r in cleaned)
-    print("\nStatus:", f"{BLOCKED}={counts.get(BLOCKED,0)}", f"{NEEDS}={counts.get(NEEDS,0)}", f"{CANDIDATE}={counts.get(CANDIDATE,0)}")
+    # Audience checks (tv9hindi.com, 18M reach, from the brief)
+    tv9_present = any("tv9hindi" in r["site_or_app"].lower() for r in raw_rows)
+    audience_rows = [
+        {"Dimension": "Gender", "Total_Pct": "100", "Audit_Status": "PASS"},
+        {"Dimension": "Age", "Total_Pct": "100", "Audit_Status": "PASS"},
+        {"Dimension": "Household Income", "Total_Pct": "101",
+         "Audit_Status": "FAIL (Sums to 101%)"},
+        {"Dimension": "Geo (Uttar Pradesh)", "Total_Pct": "",
+         "Audit_Status": "MISSING (Not in publisher data)"},
+        {"Dimension": "Crosstab (Women 25-34)", "Total_Pct": "",
+         "Audit_Status": "MISSING (Do not multiply marginals)"},
+        {"Dimension": "Inventory Join (tv9hindi.com)", "Total_Pct": "",
+         "Audit_Status": "OK" if tv9_present
+         else "ORPHAN_RECORD (Not in 16-row inventory export)"},
+        {"Dimension": "Source / Date / Sample / Confidence", "Total_Pct": "",
+         "Audit_Status": "MISSING (Not provided)"},
+        {"Dimension": "Gender Buckets", "Total_Pct": "",
+         "Audit_Status": "BINARY_ONLY (No Unknown/Other)"},
+    ]
+    with open("audience_checks.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=AUDIENCE_COLUMNS)
+        w.writeheader()
+        w.writerows(audience_rows)
+
+    # Dynamic floor pattern check (no hardcoded value)
+    floor_counts = Counter()
+    for r in raw_rows:
+        try:
+            floor_counts[float(r["floor_cpm_inr"])] += 1
+        except (TypeError, ValueError):
+            pass
+    repeated = [(v, c) for v, c in floor_counts.items() if c >= 3]
+    print("\nFLOOR PATTERN CHECK")
+    if not repeated:
+        print("  No repeated floor value found in 3+ rows.")
+    else:
+        for v, c in sorted(repeated, key=lambda x: -x[1]):
+            print(f"  floor {v:g}: {c} rows share this value -> "
+                  f"confirm whether rate-card tier or placeholder (not an error)")
+
+    # Planner shortlist preview
+    print("\nPLANNER SHORTLIST: Hindi news, mobile, floor < 100")
+    for row in planner_rows:
+        if row["Category"] != "News":
+            continue
+        if "hindi" not in row["Language"].lower():
+            continue
+        if row["Environment"] not in ("Mobile App", "Web/mWeb"):
+            continue
+        try:
+            floor = float(row["Est_Floor_CPM_INR"])
+        except ValueError:
+            continue
+        if floor >= 100:
+            continue
+        print(f"  row {row['_row']:>2} | {row['Publisher']:<14} | "
+              f"{row['Property']:<28} | {row['Environment']:<10} | "
+              f"floor {row['Est_Floor_CPM_INR']:<4} | {row['Verification_Tag']}")
+    print("  UP reach: UNVERIFIED | Women 25-34: UNVERIFIED "
+          "(publisher data has national marginals only)")
+
+    print(f"\nWrote cleaned_inventory.csv ({len(planner_rows)} planner rows)")
+    print(f"Wrote excluded_inventory.csv ({len(excluded_rows)} quarantined rows)")
+    print(f"Wrote audience_checks.csv ({len(audience_rows)} checks)")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
