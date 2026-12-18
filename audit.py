@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Clean SpendOptix inventory and optionally crawl website ads.txt files."""
 
@@ -16,7 +17,7 @@ RAW_FILE = BASE_DIR / "raw_inventory.csv"
 CLEAN_FILE = BASE_DIR / "cleaned_inventory.csv"
 SUPPLY_FILE = BASE_DIR / "supply_checks.csv"
 
-# Working publisher groups based on the supplied names.
+# Working publisher groups based on supplied property names.
 # These are candidate groups, not proof of common legal ownership.
 PUBLISHERS = {
     "JioHotstar": "JioHotstar",
@@ -62,6 +63,7 @@ CLEAN_COLUMNS = [
     "Reported Floor CPM (INR)",
 ]
 
+# One summary row per website, not one row per seller declaration.
 SUPPLY_COLUMNS = [
     "Publisher",
     "Source Row(s)",
@@ -72,10 +74,12 @@ SUPPLY_COLUMNS = [
     "File Result",
     "OWNERDOMAIN",
     "MANAGERDOMAIN",
-    "Seller Domain",
-    "Seller ID",
-    "Relationship",
-    "Certification Authority ID",
+    "Seller Declarations",
+    "Unique Seller Records",
+    "Unique DIRECT Records",
+    "Unique RESELLER Records",
+    "Unique Seller Domains",
+    "Sample Google Seller IDs",
     "Malformed Lines",
 ]
 
@@ -92,7 +96,7 @@ REQUIRED_COLUMNS = {
 
 
 def property_name(name, platform):
-    """Keep distinct inventory properties under the same publisher."""
+    """Keep distinct properties under the same publisher."""
     labels = {
         ("JioHotstar", "Mobile OTT"): "JioHotstar - Mobile OTT",
         ("JioHotstar", "CTV"): "JioHotstar - CTV",
@@ -234,7 +238,7 @@ def show_publisher_groups(raw_rows):
 
 
 def parse_ads_txt(text):
-    """Extract ownership fields and authorised seller declarations."""
+    """Extract ownership fields and seller declarations."""
     owner_domain = ""
     manager_domains = []
     sellers = []
@@ -258,7 +262,8 @@ def parse_ads_txt(text):
             if key == "OWNERDOMAIN":
                 owner_domain = value
             elif key == "MANAGERDOMAIN":
-                manager_domains.append(value)
+                if value not in manager_domains:
+                    manager_domains.append(value)
 
             continue
 
@@ -281,7 +286,7 @@ def parse_ads_txt(text):
 
 
 def check_ads_txt(domain, source_rows, publisher, timeout):
-    """Fetch one website's ads.txt and return its seller declarations."""
+    """Fetch ads.txt and return one compact summary for the website."""
     url = f"https://{domain}/ads.txt"
     checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -306,7 +311,7 @@ def check_ads_txt(domain, source_rows, publisher, timeout):
         text = ""
 
     except (URLError, TimeoutError, OSError) as error:
-        return [{
+        return {
             "Publisher": publisher,
             "Source Row(s)": source_rows,
             "Domain": domain,
@@ -316,12 +321,14 @@ def check_ads_txt(domain, source_rows, publisher, timeout):
             "File Result": f"REQUEST_ERROR: {type(error).__name__}",
             "OWNERDOMAIN": "",
             "MANAGERDOMAIN": "",
-            "Seller Domain": "",
-            "Seller ID": "",
-            "Relationship": "",
-            "Certification Authority ID": "",
+            "Seller Declarations": "",
+            "Unique Seller Records": "",
+            "Unique DIRECT Records": "",
+            "Unique RESELLER Records": "",
+            "Unique Seller Domains": "",
+            "Sample Google Seller IDs": "",
             "Malformed Lines": "",
-        }]
+        }
 
     if status != 200:
         result = f"HTTP_{status}"
@@ -341,16 +348,42 @@ def check_ads_txt(domain, source_rows, publisher, timeout):
             else "FILE_FOUND_NO_VALID_SELLERS"
         )
 
-    # Preserve one row per seller declaration.
-    if not sellers:
-        sellers = [{
-            "seller_domain": "",
-            "seller_id": "",
-            "relationship": "",
-            "certification_id": "",
-        }]
+    # Remove exact duplicate seller records for the summary counts.
+    unique_sellers = list({
+        (
+            seller["seller_domain"],
+            seller["seller_id"],
+            seller["relationship"],
+            seller["certification_id"],
+        ): seller
+        for seller in sellers
+    }.values())
 
-    return [{
+    direct_count = sum(
+        seller["relationship"] == "DIRECT"
+        for seller in unique_sellers
+    )
+    reseller_count = sum(
+        seller["relationship"] == "RESELLER"
+        for seller in unique_sellers
+    )
+
+    seller_domains = sorted({
+        seller["seller_domain"]
+        for seller in unique_sellers
+        if seller["seller_domain"]
+    })
+
+    google_ids = []
+    for seller in unique_sellers:
+        if (
+            seller["seller_domain"] == "google.com"
+            and seller["seller_id"]
+            and seller["seller_id"] not in google_ids
+        ):
+            google_ids.append(seller["seller_id"])
+
+    return {
         "Publisher": publisher,
         "Source Row(s)": source_rows,
         "Domain": domain,
@@ -360,16 +393,18 @@ def check_ads_txt(domain, source_rows, publisher, timeout):
         "File Result": result,
         "OWNERDOMAIN": owner_domain,
         "MANAGERDOMAIN": "; ".join(manager_domains),
-        "Seller Domain": seller["seller_domain"],
-        "Seller ID": seller["seller_id"],
-        "Relationship": seller["relationship"],
-        "Certification Authority ID": seller["certification_id"],
+        "Seller Declarations": len(sellers),
+        "Unique Seller Records": len(unique_sellers),
+        "Unique DIRECT Records": direct_count,
+        "Unique RESELLER Records": reseller_count,
+        "Unique Seller Domains": len(seller_domains),
+        "Sample Google Seller IDs": "; ".join(google_ids[:5]),
         "Malformed Lines": malformed,
-    } for seller in sellers]
+    }
 
 
 def run_crawl(raw_rows, timeout):
-    """Check ads.txt files for website domains in the raw inventory."""
+    """Check website ads.txt files and save one row per domain."""
     sites = defaultdict(list)
 
     for row in raw_rows:
@@ -395,29 +430,34 @@ def run_crawl(raw_rows, timeout):
         publisher = ", ".join(sorted(publisher_names))
         source_rows = ", ".join(row["row"] for row in rows)
 
-        domain_results = check_ads_txt(
+        summary = check_ads_txt(
             domain, source_rows, publisher, timeout
         )
-        results.extend(domain_results)
+        results.append(summary)
 
         print(
             f"{domain:<24} "
-            f"{domain_results[0]['File Result']}"
+            f"{summary['File Result']:<32} "
+            f"Seller records: {summary['Unique Seller Records']}"
         )
 
     write_csv(SUPPLY_FILE, results, SUPPLY_COLUMNS)
 
-    print(f"\nSaved evidence to {SUPPLY_FILE.name}")
+    print(f"\nSaved compact evidence to {SUPPLY_FILE.name}")
+    print(f"Summary contains {len(results)} website rows.")
     print(
-        "A seller declaration does not prove an active "
-        "SpendOptix/DV360 deal."
+        "Seller counts are based on declarations in ads.txt; "
+        "they do not prove an active SpendOptix/DV360 deal."
     )
     print("This crawl checks website ads.txt only.")
     print(
         "For apps/CTV, first confirm the official app developer "
         "domain, then check app-ads.txt."
     )
-    print("sellers.json cross-checks are a separate validation step.")
+    print(
+        "Google seller IDs are included as samples for "
+        "targeted sellers.json cross-checks."
+    )
 
 
 def main():
