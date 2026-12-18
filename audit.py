@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Clean SpendOptix inventory and optionally crawl website ads.txt files."""
 
@@ -16,8 +17,8 @@ RAW_FILE = BASE_DIR / "raw_inventory.csv"
 CLEAN_FILE = BASE_DIR / "cleaned_inventory.csv"
 SUPPLY_FILE = BASE_DIR / "supply_checks.csv"
 
-# Working brand groups based on the names in the sample.
-# These are candidate groupings, not proof of common legal ownership.
+# Working publisher groups based on the supplied names.
+# These are candidate groups, not proof of common legal ownership.
 PUBLISHERS = {
     "JioHotstar": "JioHotstar",
     "facebook.com": "Facebook",
@@ -80,13 +81,19 @@ SUPPLY_COLUMNS = [
 ]
 
 REQUIRED_COLUMNS = {
-    "row", "site_or_app", "platform", "environment", "media_type",
-    "reach_m", "floor_cpm_inr", "language",
+    "row",
+    "site_or_app",
+    "platform",
+    "environment",
+    "media_type",
+    "reach_m",
+    "floor_cpm_inr",
+    "language",
 }
 
 
 def property_name(name, platform):
-    """Keep distinct inventory properties separate under one publisher."""
+    """Keep distinct inventory properties under the same publisher."""
     labels = {
         ("JioHotstar", "Mobile OTT"): "JioHotstar - Mobile OTT",
         ("JioHotstar", "CTV"): "JioHotstar - CTV",
@@ -101,6 +108,7 @@ def property_name(name, platform):
 
 
 def clean_environment(platform, environment):
+    """Standardise the supplied environment without guessing."""
     if platform == "Mobile OTT" or environment == "App, OTT":
         return "Mobile OTT"
     if platform == "CTV" or environment == "CTV":
@@ -111,28 +119,37 @@ def clean_environment(platform, environment):
 
 
 def clean_language(value):
-    """Standardise separators only; do not infer or replace languages."""
+    """Standardise separators without changing supplied languages."""
     languages = []
+
     for part in value.replace("+", ",").split(","):
         language = part.strip()
+
         if language and language.casefold() not in {
             item.casefold() for item in languages
         }:
             languages.append(language)
+
     return ", ".join(languages)
 
 
 def read_raw():
+    """Read and validate the original inventory CSV."""
     if not RAW_FILE.exists():
-        raise FileNotFoundError("Keep raw_inventory.csv beside audit.py.")
+        raise FileNotFoundError(
+            "Keep raw_inventory.csv in the same folder as audit.py."
+        )
 
     with RAW_FILE.open(newline="", encoding="utf-8-sig") as file:
         reader = csv.DictReader(file)
         missing = REQUIRED_COLUMNS - set(reader.fieldnames or [])
+
         if missing:
             raise ValueError(
-                "Missing input columns: " + ", ".join(sorted(missing))
+                "Missing input columns: "
+                + ", ".join(sorted(missing))
             )
+
         rows = list(reader)
 
     if not rows:
@@ -147,11 +164,14 @@ def read_raw():
                 raise ValueError(
                     f"Invalid {field} on source row {row['row']}."
                 )
+
     return rows
 
 
 def clean_rows(raw_rows):
+    """Create the planner-facing inventory."""
     cleaned = []
+
     for row in raw_rows:
         source_name = row["site_or_app"].strip()
         platform = row["platform"].strip()
@@ -170,11 +190,12 @@ def clean_rows(raw_rows):
             "Reported Reach (M)": row["reach_m"].strip(),
             "Reported Floor CPM (INR)": row["floor_cpm_inr"].strip(),
         })
+
     return cleaned
 
 
 def write_csv(path, rows, columns):
-    # Write mode replaces an old output; it does not append duplicate rows.
+    """Write a CSV, replacing any previous output."""
     with path.open("w", newline="", encoding="utf-8-sig") as file:
         writer = csv.DictWriter(file, fieldnames=columns)
         writer.writeheader()
@@ -182,28 +203,39 @@ def write_csv(path, rows, columns):
 
 
 def show_publisher_groups(raw_rows):
+    """Show candidate groups and warn against adding their reach."""
     groups = defaultdict(list)
+
     for row in raw_rows:
         name = row["site_or_app"].strip()
-        groups[PUBLISHERS.get(name, name)].append(row)
+        publisher = PUBLISHERS.get(name, name)
+        groups[publisher].append(row)
 
     print("\nMULTI-PROPERTY PUBLISHER GROUPS")
+
     for publisher, properties in sorted(groups.items()):
         if len(properties) < 2:
             continue
+
         reaches = [float(row["reach_m"]) for row in properties]
-        names = ", ".join(row["site_or_app"].strip() for row in properties)
+        names = ", ".join(
+            row["site_or_app"].strip() for row in properties
+        )
+
         print(f"\n{publisher} ({len(properties)} properties): {names}")
         print(f"  Reported property reach: {', '.join(map(str, reaches))}M")
-        print(f"  Arithmetic sum (not unique reach): {sum(reaches):g}M")
+        print(f"  Arithmetic sum (NOT unique reach): {sum(reaches):g}M")
         print("  Publisher-level unique reach: NOT MEASURED")
 
-    print("\nPublisher groups are working name-based classifications, not ownership proof.")
+    print(
+        "\nPublisher groups are working name-based classifications, "
+        "not proof of common ownership."
+    )
     print("Do not add property reach figures to claim unique publisher reach.")
 
 
 def parse_ads_txt(text):
-    """Read ads.txt metadata and seller declarations."""
+    """Extract ownership fields and authorised seller declarations."""
     owner_domain = ""
     manager_domains = []
     sellers = []
@@ -211,21 +243,31 @@ def parse_ads_txt(text):
 
     for original_line in text.splitlines():
         line = original_line.split("#", 1)[0].strip()
+
         if not line:
             continue
 
-        if re.match(r"^(OWNERDOMAIN|MANAGERDOMAIN|INVENTORYPARTNERDOMAIN)\s*=", line, re.IGNORECASE):
+        if re.match(
+            r"^(OWNERDOMAIN|MANAGERDOMAIN|INVENTORYPARTNERDOMAIN)\s*=",
+            line,
+            re.IGNORECASE,
+        ):
             key, value = line.split("=", 1)
             key = key.strip().upper()
             value = value.strip().lower()
+
             if key == "OWNERDOMAIN":
                 owner_domain = value
             elif key == "MANAGERDOMAIN":
                 manager_domains.append(value)
+
             continue
 
         parts = [part.strip() for part in line.split(",")]
-        if len(parts) < 3 or parts[2].upper() not in {"DIRECT", "RESELLER"}:
+
+        if len(parts) < 3 or parts[2].upper() not in {
+            "DIRECT", "RESELLER"
+        }:
             malformed += 1
             continue
 
@@ -240,19 +282,30 @@ def parse_ads_txt(text):
 
 
 def check_ads_txt(domain, source_rows, publisher, timeout):
-    """Fetch a website ads.txt file and return one row per seller entry."""
+    """Fetch one website's ads.txt and return its seller declarations."""
     url = f"https://{domain}/ads.txt"
     checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    request = Request(url, headers={"User-Agent": "SpendOptixInventoryAudit/1.0"})
+
+    request = Request(
+        url,
+        headers={"User-Agent": "SpendOptixInventoryAudit/1.0"},
+    )
 
     try:
         with urlopen(request, timeout=timeout) as response:
             status = response.status
             final_url = response.geturl()
             content_type = response.headers.get("Content-Type", "")
-            text = response.read(500_000).decode("utf-8", errors="replace")
+            text = response.read(500_000).decode(
+                "utf-8", errors="replace"
+            )
+
     except HTTPError as error:
-        status, final_url, content_type, text = error.code, error.geturl(), "", ""
+        status = error.code
+        final_url = error.geturl()
+        content_type = ""
+        text = ""
+
     except (URLError, TimeoutError, OSError) as error:
         return [{
             "Publisher": publisher,
@@ -274,23 +327,28 @@ def check_ads_txt(domain, source_rows, publisher, timeout):
     if status != 200:
         result = f"HTTP_{status}"
         owner_domain, manager_domains, sellers, malformed = "", [], [], 0
+
     elif "html" in content_type.lower() or re.search(
         r"<\s*html\b", text[:1000], re.IGNORECASE
     ):
         result = "HTML_RESPONSE_NOT_ADS_TXT"
         owner_domain, manager_domains, sellers, malformed = "", [], [], 0
+
     else:
         owner_domain, manager_domains, sellers, malformed = parse_ads_txt(text)
         result = (
-            "FILE_FOUND_WITH_SELLERS" if sellers
+            "FILE_FOUND_WITH_SELLERS"
+            if sellers
             else "FILE_FOUND_NO_VALID_SELLERS"
         )
 
-    # Keep one output row per seller declaration for easier review.
+    # Preserve one row per seller declaration.
     if not sellers:
         sellers = [{
-            "seller_domain": "", "seller_id": "",
-            "relationship": "", "certification_id": "",
+            "seller_domain": "",
+            "seller_id": "",
+            "relationship": "",
+            "certification_id": "",
         }]
 
     return [{
@@ -312,59 +370,91 @@ def check_ads_txt(domain, source_rows, publisher, timeout):
 
 
 def run_crawl(raw_rows, timeout):
-    """Crawl ads.txt for website domains in the raw input."""
+    """Check ads.txt files for website domains in the raw inventory."""
     sites = defaultdict(list)
+
     for row in raw_rows:
         domain = row["site_or_app"].strip().lower()
+
         if "." in domain and " " not in domain and "/" not in domain:
             sites[domain].append(row)
 
     results = []
     print("\nWEBSITE ADS.TXT CHECKS")
+
     for domain in sorted(sites):
         rows = sites[domain]
+
         publisher_names = {
-            PUBLISHERS.get(row["site_or_app"].strip(), row["site_or_app"].strip())
+            PUBLISHERS.get(
+                row["site_or_app"].strip(),
+                row["site_or_app"].strip(),
+            )
             for row in rows
         }
+
         publisher = ", ".join(sorted(publisher_names))
         source_rows = ", ".join(row["row"] for row in rows)
-        domain_results = check_ads_txt(domain, source_rows, publisher, timeout)
+
+        domain_results = check_ads_txt(
+            domain, source_rows, publisher, timeout
+        )
         results.extend(domain_results)
-        status = domain_results[0]["File Result"]
-        print(f"{domain:<24} {status}")
+
+        print(
+            f"{domain:<24} "
+            f"{domain_results[0]['File Result']}"
+        )
 
     write_csv(SUPPLY_FILE, results, SUPPLY_COLUMNS)
-    print(f"\nSaved {len(results)} evidence rows to {SUPPLY_FILE.name}")
-    print("A seller declaration is not proof of an active SpendOptix/DV360 deal.")
+
+    print(f"\nSaved evidence to {SUPPLY_FILE.name}")
+    print(
+        "A seller declaration does not prove an active "
+        "SpendOptix/DV360 deal."
+    )
     print("This crawl checks website ads.txt only.")
-    print("For apps/CTV, first confirm the official app developer domain, then check app-ads.txt.")
+    print(
+        "For apps/CTV, first confirm the official app developer "
+        "domain, then check app-ads.txt."
+    )
     print("sellers.json cross-checks are a separate validation step.")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Clean SpendOptix inventory and optionally check supply files."
+        description="Clean SpendOptix inventory and check supply files."
     )
+
     parser.add_argument(
-        "--crawl", action="store_true",
-        help="also fetch website ads.txt files and save supply_checks.csv"
+        "--crawl",
+        action="store_true",
+        help="also fetch website ads.txt files",
     )
+
     parser.add_argument(
-        "--timeout", type=int, default=10,
-        help="network timeout in seconds for each website (default: 10)"
+        "--timeout",
+        type=int,
+        default=10,
+        help="network timeout in seconds (default: 10)",
     )
+
     args = parser.parse_args()
 
     raw_rows = read_raw()
     cleaned = clean_rows(raw_rows)
+
     write_csv(CLEAN_FILE, cleaned, CLEAN_COLUMNS)
 
     print(f"Read {len(raw_rows)} rows from {RAW_FILE.name}")
-    print(f"Created {CLEAN_FILE.name}: {len(cleaned)} rows, {len(CLEAN_COLUMNS)} columns")
+    print(
+        f"Created {CLEAN_FILE.name}: "
+        f"{len(cleaned)} rows, {len(CLEAN_COLUMNS)} columns"
+    )
     print("S.No. follows the original source row number.")
     print("Publisher names repeat on every property row for filtering.")
-    print("Reach and CPM are unchanged; only language separators are standardised.")
+    print("Reach and CPM are unchanged.")
+    print("Only language separators are standardised.")
 
     show_publisher_groups(raw_rows)
 
