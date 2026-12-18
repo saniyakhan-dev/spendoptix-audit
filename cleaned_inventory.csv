@@ -1,17 +1,17 @@
-﻿Publisher,Property,Category,Environment,Format,Language,Reported Reach (M),Reported Floor CPM (INR)
-JioHotstar,JioHotstar - Mobile OTT,OTT / Streaming,Mobile OTT,Video,"Hindi, English",330,218
-JioHotstar,JioHotstar - CTV,OTT / Streaming,CTV,Video,"Hindi, English",130.4,260
-Facebook,facebook.com,Social,Web / mobile web,Display,English,315,80
-WhatsApp,whatsapp.com,Messaging,Web / mobile web,Display,English,45,150
-Netflix,Netflix CTV,OTT / Streaming,CTV,Video,"Hindi, English",30,650
-Dainik Bhaskar,bhaskar.com,News,Web / mobile web,Display,Marathi,31.5,60
-Dainik Bhaskar,Dainik Bhaskar App,News,App,Display,Hindi,22.5,60
-Zee News,Zee News App,News,App,Display,Punjabi,9,60
-NDTV,ndtv.com,News,Web / mobile web,Display,English,45,80
-NDTV,ndtv.in,News,Web / mobile web,Display,English,18,60
-NDTV,NDTV App,News,App,Display,"English, Hindi",12.2,80
-Way2News,Way2News App,News,App,Display,Telugu,13.5,60
-Way2News,Way2News - Short News App,News,Mobile OTT,Video,"Telugu, Tamil, Hindi",10,60
-Dailyhunt,dailyhunt.in,News / Aggregation,Web / mobile web,Display,Multilingual,13.5,60
-Roblox,Roblox App,Gaming / UGC,App,Display,English,7.2,60
-Sarkari Result,sarkariresult.com,Jobs / Information,Web / mobile web,Display,Hindi,27,60
+﻿S.No.,Publisher,Property,Category,Environment,Format,Language,Reported Reach (M),Reported Floor CPM (INR)
+1,JioHotstar,JioHotstar - Mobile OTT,OTT / Streaming,Mobile OTT,Video,"Hindi, English",330,218
+2,JioHotstar,JioHotstar - CTV,OTT / Streaming,CTV,Video,"Hindi, English",130.4,260
+3,Facebook,facebook.com,Social,Web / mobile web,Display,English,315,80
+4,WhatsApp,whatsapp.com,Messaging,Web / mobile web,Display,English,45,150
+5,Netflix,Netflix CTV,OTT / Streaming,CTV,Video,"Hindi, English",30,650
+6,Dainik Bhaskar,bhaskar.com,News,Web / mobile web,Display,Marathi,31.5,60
+7,Dainik Bhaskar,Dainik Bhaskar App,News,App,Display,Hindi,22.5,60
+8,Zee News,Zee News App,News,App,Display,Punjabi,9,60
+9,NDTV,ndtv.com,News,Web / mobile web,Display,English,45,80
+10,NDTV,ndtv.in,News,Web / mobile web,Display,English,18,60
+11,NDTV,NDTV App,News,App,Display,"English, Hindi",12.2,80
+12,Way2News,Way2News App,News,App,Display,Telugu,13.5,60
+13,Way2News,Way2News - Short News App,News,Mobile OTT,Video,"Telugu, Tamil, Hindi",10,60
+14,Dailyhunt,dailyhunt.in,News / Aggregation,Web / mobile web,Display,Multilingual,13.5,60
+15,Roblox,Roblox App,Gaming / UGC,App,Display,English,7.2,60
+16,Sarkari Result,sarkariresult.com,Jobs / Information,Web / mobile web,Display,Hindi,27,60
