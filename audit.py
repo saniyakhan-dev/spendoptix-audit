@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """Clean SpendOptix inventory and optionally crawl website ads.txt files."""
 
